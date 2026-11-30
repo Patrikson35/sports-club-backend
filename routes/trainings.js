@@ -1095,6 +1095,27 @@ router.get('/:id', authenticateToken, async (req, res, next) => {
     // Get exercises
     const exerciseNameColumn = await resolveExercisesNameColumn(db);
     const exerciseDifficultyColumn = await resolveExercisesDifficultyColumn(db);
+    const exerciseYoutubeUrlColumn = await resolveExistingColumn(db, 'exercises', ['youtube_url', 'youtubeUrl']);
+    const exerciseYoutubeVideoIdColumn = await resolveExistingColumn(db, 'exercises', ['youtube_video_id', 'youtubeVideoId']);
+    const exerciseImageColumn = await resolveExistingColumn(db, 'exercises', ['image_url', 'imageUrl', 'thumbnail_url']);
+
+    // section column may hold a plain key (warmup/main/...) or an FK into training_sections.
+    const sectionReference = trainingExercisesSectionColumn
+      ? await resolveForeignKeyReference(db, 'training_exercises', trainingExercisesSectionColumn)
+      : null;
+    const sectionJoinsTrainingSections = String(sectionReference?.referencedTableName || '').toLowerCase() === 'training_sections';
+    const trainingSectionsTypeColumn = sectionJoinsTrainingSections
+      ? await resolveExistingColumn(db, 'training_sections', ['section_type', 'section', 'type', 'name'])
+      : null;
+
+    const sectionValueSelectSql = trainingExercisesSectionColumn
+      ? (sectionJoinsTrainingSections && trainingSectionsTypeColumn
+          ? `COALESCE(tsec.${quoteIdentifier(trainingSectionsTypeColumn)}, te.${quoteIdentifier(trainingExercisesSectionColumn)}) AS section_value`
+          : `te.${quoteIdentifier(trainingExercisesSectionColumn)} AS section_value`)
+      : 'NULL AS section_value';
+    const sectionJoinSql = sectionJoinsTrainingSections
+      ? `LEFT JOIN training_sections tsec ON tsec.id = te.${quoteIdentifier(trainingExercisesSectionColumn)}`
+      : '';
 
     const exerciseReference = buildTrainingExerciseReferenceSql(trainingExercisesFkColumns, trainingId, 'te', {
       sectionColumn: trainingExercisesSectionColumn,
@@ -1108,14 +1129,19 @@ router.get('/:id', authenticateToken, async (req, res, next) => {
             te.sequence_order,
             te.duration_minutes,
             te.notes,
+            ${sectionValueSelectSql},
             e.id AS exercise_id,
             ${exerciseNameColumn ? `e.${exerciseNameColumn} AS exercise_name` : 'NULL AS exercise_name'},
             e.description,
             ${exerciseDifficultyColumn ? `e.${exerciseDifficultyColumn} AS exercise_difficulty` : 'NULL AS exercise_difficulty'},
+            ${exerciseYoutubeUrlColumn ? `e.${quoteIdentifier(exerciseYoutubeUrlColumn)} AS youtube_url` : 'NULL AS youtube_url'},
+            ${exerciseYoutubeVideoIdColumn ? `e.${quoteIdentifier(exerciseYoutubeVideoIdColumn)} AS youtube_video_id` : 'NULL AS youtube_video_id'},
+            ${exerciseImageColumn ? `e.${quoteIdentifier(exerciseImageColumn)} AS image_url` : 'NULL AS image_url'},
             ec.name as category_name
           FROM training_exercises te
           JOIN exercises e ON te.exercise_id = e.id
           LEFT JOIN exercise_categories ec ON e.category_id = ec.id
+          ${sectionJoinSql}
           WHERE ${exerciseReference.sql}
           ORDER BY te.sequence_order
         `, exerciseReference.params)
@@ -1183,6 +1209,10 @@ router.get('/:id', authenticateToken, async (req, res, next) => {
         difficulty: ex.exercise_difficulty,
         duration: ex.duration_minutes,
         order: ex.sequence_order,
+        section: ex.section_value,
+        youtubeUrl: ex.youtube_url,
+        youtubeVideoId: ex.youtube_video_id,
+        imageUrl: ex.image_url,
         notes: ex.notes
       })),
       attendance: attendance.map(att => ({
