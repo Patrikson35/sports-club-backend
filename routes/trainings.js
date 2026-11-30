@@ -1206,6 +1206,91 @@ router.get('/:id', authenticateToken, async (req, res, next) => {
 });
 
 // POST /api/trainings - Create training session
+// Shared by POST and PUT: optionally remove existing exercise rows, then insert the provided ones.
+const persistTrainingExercises = async (connection, trainingId, exercises, options = {}) => {
+  const exerciseList = Array.isArray(exercises) ? exercises : [];
+
+  const trainingExercisesFkColumn = await ensureTrainingExercisesSchema(connection);
+  if (exerciseList.length > 0 && !trainingExercisesFkColumn) {
+    throw new Error('Training exercises schema is missing foreign key column');
+  }
+
+  if (options.replaceExisting) {
+    const exerciseFkColumns = await resolveTrainingExercisesForeignKeyColumns(connection);
+    const sectionColumn = await resolveTrainingExercisesSectionColumn(connection);
+    const trainingSectionsTrainingColumn = await resolveTrainingSectionsTrainingColumn(connection);
+
+    const exerciseReference = buildTrainingExerciseReferenceSql(exerciseFkColumns, trainingId, 'te', {
+      sectionColumn,
+      trainingSectionsTrainingColumn,
+    });
+    if (exerciseReference.sql !== '1 = 0') {
+      await connection.query(
+        `DELETE te FROM training_exercises te WHERE ${exerciseReference.sql}`,
+        exerciseReference.params
+      );
+    }
+
+    if (trainingSectionsTrainingColumn) {
+      await connection.query(
+        `DELETE FROM training_sections WHERE ${quoteIdentifier(trainingSectionsTrainingColumn)} = ?`,
+        [trainingId]
+      );
+    }
+  }
+
+  if (exerciseList.length === 0) return;
+
+  const trainingExercisesSectionMeta = await resolveTrainingExercisesSectionColumnMeta(connection);
+  const trainingExercisesSectionReference = trainingExercisesSectionMeta?.name
+    ? await resolveForeignKeyReference(connection, 'training_exercises', trainingExercisesSectionMeta.name)
+    : null;
+  const sectionUsesTrainingSections = String(trainingExercisesSectionReference?.referencedTableName || '').toLowerCase() === 'training_sections';
+  const trainingSectionResolverCache = { sectionIdByKey: new Map(), config: null };
+
+  for (let i = 0; i < exerciseList.length; i++) {
+    const ex = exerciseList[i];
+    const persistedExerciseId = await resolvePersistedExerciseId(connection, ex, {
+      reqUser: options.reqUser,
+      teamId: options.teamId,
+    });
+    if (!persistedExerciseId) {
+      const exerciseLabel = String(ex?.title || ex?.name || `#${i + 1}`).trim();
+      const unresolvedReferenceError = new Error(`Invalid reference - related record not found (${exerciseLabel})`);
+      unresolvedReferenceError.statusCode = 400;
+      unresolvedReferenceError.details = {
+        exerciseLabel,
+        requestedExerciseId: ex?.exerciseId || null,
+      };
+      throw unresolvedReferenceError;
+    }
+
+    const insertColumns = [trainingExercisesFkColumn, 'exercise_id', 'sequence_order', 'duration_minutes', 'notes'];
+    const insertValues = [trainingId, persistedExerciseId, i + 1, ex.duration, ex.notes || null];
+
+    if (trainingExercisesSectionMeta?.name) {
+      let resolvedSectionValue = null;
+      if (sectionUsesTrainingSections) {
+        resolvedSectionValue = await resolveTrainingSectionIdForExercise(connection, trainingId, ex, trainingSectionResolverCache);
+      }
+      if (!Number.isFinite(Number(resolvedSectionValue)) || Number(resolvedSectionValue) <= 0) {
+        resolvedSectionValue = resolveTrainingExerciseSectionValue(ex, trainingExercisesSectionMeta);
+      }
+
+      insertColumns.push(trainingExercisesSectionMeta.name);
+      insertValues.push(resolvedSectionValue);
+    }
+
+    const placeholders = insertColumns.map(() => '?').join(', ');
+    const insertColumnsSql = insertColumns.map((columnName) => quoteIdentifier(columnName)).join(', ');
+    await connection.query(`
+      INSERT INTO training_exercises 
+      (${insertColumnsSql})
+      VALUES (${placeholders})
+    `, insertValues);
+  }
+};
+
 router.post('/', authenticateToken, requireRole(['club', 'coach']), async (req, res, next) => {
   try {
     const { 
@@ -1252,13 +1337,6 @@ router.post('/', authenticateToken, requireRole(['club', 'coach']), async (req, 
       await connection.beginTransaction();
       await ensureTrainingSessionScheduleColumns(connection);
       const dateColumn = await resolveTrainingDateColumn(connection);
-      const trainingExercisesFkColumn = await ensureTrainingExercisesSchema(connection);
-      const trainingExercisesSectionMeta = await resolveTrainingExercisesSectionColumnMeta(connection);
-      const trainingExercisesSectionReference = trainingExercisesSectionMeta?.name
-        ? await resolveForeignKeyReference(connection, 'training_exercises', trainingExercisesSectionMeta.name)
-        : null;
-      const sectionUsesTrainingSections = String(trainingExercisesSectionReference?.referencedTableName || '').toLowerCase() === 'training_sections';
-      const trainingSectionResolverCache = { sectionIdByKey: new Map(), config: null };
       
       // Insert training session
       const [result] = await connection.query(`
@@ -1270,53 +1348,10 @@ router.post('/', authenticateToken, requireRole(['club', 'coach']), async (req, 
       const trainingId = result.insertId;
       
       // Insert exercises
-      if (exercises.length > 0) {
-        if (!trainingExercisesFkColumn) {
-          throw new Error('Training exercises schema is missing foreign key column');
-        }
-
-        for (let i = 0; i < exercises.length; i++) {
-          const ex = exercises[i];
-          const persistedExerciseId = await resolvePersistedExerciseId(connection, ex, {
-            reqUser: req.user,
-            teamId,
-          });
-          if (!persistedExerciseId) {
-            const exerciseLabel = String(ex?.title || ex?.name || `#${i + 1}`).trim();
-            const unresolvedReferenceError = new Error(`Invalid reference - related record not found (${exerciseLabel})`);
-            unresolvedReferenceError.statusCode = 400;
-            unresolvedReferenceError.details = {
-              exerciseLabel,
-              requestedExerciseId: ex?.exerciseId || null,
-            };
-            throw unresolvedReferenceError;
-          }
-
-          const insertColumns = [trainingExercisesFkColumn, 'exercise_id', 'sequence_order', 'duration_minutes', 'notes'];
-          const insertValues = [trainingId, persistedExerciseId, i + 1, ex.duration, ex.notes || null];
-
-          if (trainingExercisesSectionMeta?.name) {
-            let resolvedSectionValue = null;
-            if (sectionUsesTrainingSections) {
-              resolvedSectionValue = await resolveTrainingSectionIdForExercise(connection, trainingId, ex, trainingSectionResolverCache);
-            }
-            if (!Number.isFinite(Number(resolvedSectionValue)) || Number(resolvedSectionValue) <= 0) {
-              resolvedSectionValue = resolveTrainingExerciseSectionValue(ex, trainingExercisesSectionMeta);
-            }
-
-            insertColumns.push(trainingExercisesSectionMeta.name);
-            insertValues.push(resolvedSectionValue);
-          }
-
-          const placeholders = insertColumns.map(() => '?').join(', ');
-          const insertColumnsSql = insertColumns.map((columnName) => quoteIdentifier(columnName)).join(', ');
-          await connection.query(`
-            INSERT INTO training_exercises 
-            (${insertColumnsSql})
-            VALUES (${placeholders})
-          `, insertValues);
-        }
-      }
+      await persistTrainingExercises(connection, trainingId, exercises, {
+        reqUser: req.user,
+        teamId,
+      });
       
       await connection.commit();
       
@@ -1366,6 +1401,7 @@ router.put('/:id', authenticateToken, requireRole(['club', 'coach']), async (req
       session_type,
       sessionType,
       indicatorCode,
+      exercises,
     } = req.body;
 
     const resolvedTitle = title || name;
@@ -1429,22 +1465,52 @@ router.put('/:id', authenticateToken, requireRole(['club', 'coach']), async (req
       params.push(status);
     }
 
-    if (updates.length === 0) {
+    const hasExerciseUpdate = Array.isArray(exercises);
+
+    if (updates.length === 0 && !hasExerciseUpdate) {
       return res.status(400).json({ error: 'No updatable fields provided' });
     }
 
-    params.push(trainingId);
+    const connection = await db.getConnection();
+    try {
+      await connection.beginTransaction();
 
-    const [result] = await db.query(
-      `UPDATE training_sessions SET ${updates.join(', ')} WHERE id = ?`,
-      params
-    );
+      const [existingRows] = await connection.query(
+        'SELECT id, team_id FROM training_sessions WHERE id = ? LIMIT 1',
+        [trainingId]
+      );
+      if (!Array.isArray(existingRows) || existingRows.length === 0) {
+        await connection.rollback();
+        return res.status(404).json({ error: 'Training not found' });
+      }
 
-    if (!result?.affectedRows) {
-      return res.status(404).json({ error: 'Training not found' });
+      if (updates.length > 0) {
+        await connection.query(
+          `UPDATE training_sessions SET ${updates.join(', ')} WHERE id = ?`,
+          [...params, trainingId]
+        );
+      }
+
+      if (hasExerciseUpdate) {
+        const resolvedTeamIdForExercises = teamId !== undefined && teamId !== null && String(teamId).trim() !== ''
+          ? teamId
+          : existingRows[0]?.team_id;
+
+        await persistTrainingExercises(connection, trainingId, exercises, {
+          reqUser: req.user,
+          teamId: resolvedTeamIdForExercises,
+          replaceExisting: true,
+        });
+      }
+
+      await connection.commit();
+      res.json({ id: trainingId, message: 'Training session updated successfully' });
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
     }
-
-    res.json({ id: trainingId, message: 'Training session updated successfully' });
   } catch (error) {
     next(error);
   }
