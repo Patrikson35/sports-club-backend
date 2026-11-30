@@ -3,6 +3,49 @@ const router = express.Router();
 const db = require('../config/database');
 const { authenticateToken, requireRole } = require('../middleware/auth');
 
+// The production attendance table predates this route and may be missing
+// per-player columns; heal the schema once per process before first use.
+let attendanceSchemaPromise = null;
+const ensureAttendanceSchema = () => {
+  if (!attendanceSchemaPromise) {
+    attendanceSchemaPromise = (async () => {
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS attendance (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          training_id INT NOT NULL,
+          user_id INT NULL,
+          status VARCHAR(32) NULL,
+          minutes_participated INT NULL,
+          notes TEXT NULL,
+          recorded_by INT NULL,
+          recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_attendance_training (training_id),
+          INDEX idx_attendance_user (user_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+
+      const addColumnIfMissing = async (statement) => {
+        try {
+          await db.query(statement);
+        } catch (error) {
+          if (error?.code !== 'ER_DUP_FIELDNAME') throw error;
+        }
+      };
+
+      await addColumnIfMissing('ALTER TABLE attendance ADD COLUMN user_id INT NULL');
+      await addColumnIfMissing('ALTER TABLE attendance ADD COLUMN minutes_participated INT NULL');
+      await addColumnIfMissing('ALTER TABLE attendance ADD COLUMN notes TEXT NULL');
+      await addColumnIfMissing('ALTER TABLE attendance ADD COLUMN recorded_by INT NULL');
+      await addColumnIfMissing('ALTER TABLE attendance ADD COLUMN recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP');
+    })().catch((error) => {
+      attendanceSchemaPromise = null;
+      throw error;
+    });
+  }
+
+  return attendanceSchemaPromise;
+};
+
 const getParentScopedChildUserIds = async (connection, parentUserId) => {
   const childIds = new Set();
 
@@ -36,6 +79,7 @@ const getParentScopedChildUserIds = async (connection, parentUserId) => {
 // GET /api/attendance/:trainingId - Get attendance for training
 router.get('/:trainingId', authenticateToken, async (req, res, next) => {
   try {
+    await ensureAttendanceSchema();
     const role = req.user?.role;
     let query = `
       SELECT 
@@ -76,9 +120,9 @@ router.get('/:trainingId', authenticateToken, async (req, res, next) => {
       attendance: attendance.map(a => ({
         id: a.id,
         status: a.status,
-        minutesPresent: a.minutes_present,
+        minutesPresent: a.minutes_participated,
         notes: a.notes,
-        date: a.date,
+        date: a.recorded_at,
         player: {
           id: a.player_id,
           jerseyNumber: a.jersey_number,
@@ -97,21 +141,31 @@ router.get('/:trainingId', authenticateToken, async (req, res, next) => {
 // POST /api/attendance - Record attendance
 router.post('/', authenticateToken, requireRole(['club', 'coach']), async (req, res, next) => {
   try {
-    const { trainingSessionId, playerId, status, minutesPresent, notes, date } = req.body;
-    
+    await ensureAttendanceSchema();
+    const { trainingSessionId, playerId, status, minutesPresent, notes } = req.body;
+
+    const safeTrainingId = Number(trainingSessionId);
+    const safePlayerId = Number(playerId);
+    if (!Number.isFinite(safeTrainingId) || safeTrainingId <= 0 || !Number.isFinite(safePlayerId) || safePlayerId <= 0) {
+      return res.status(400).json({
+        error: 'Missing required fields',
+        required: ['trainingSessionId', 'playerId']
+      });
+    }
+
     // Check if record exists
     const [existing] = await db.query(
       'SELECT id FROM attendance WHERE training_id = ? AND user_id = ?',
-      [trainingSessionId, playerId]
+      [safeTrainingId, safePlayerId]
     );
-    
+
     if (existing.length > 0) {
       // Update existing
       await db.query(
         'UPDATE attendance SET status = ?, minutes_participated = ?, notes = ? WHERE id = ?',
-        [status, minutesPresent || 0, notes, existing[0].id]
+        [status, minutesPresent || 0, notes || null, existing[0].id]
       );
-      
+
       res.json({
         id: existing[0].id,
         message: 'Attendance updated successfully'
@@ -119,10 +173,10 @@ router.post('/', authenticateToken, requireRole(['club', 'coach']), async (req, 
     } else {
       // Create new
       const [result] = await db.query(
-        'INSERT INTO attendance (training_id, user_id, status, minutes_participated, notes) VALUES (?, ?, ?, ?, ?)',
-        [trainingSessionId, playerId, status, minutesPresent || 0, notes]
+        'INSERT INTO attendance (training_id, user_id, status, minutes_participated, notes, recorded_by) VALUES (?, ?, ?, ?, ?, ?)',
+        [safeTrainingId, safePlayerId, status, minutesPresent || 0, notes || null, req.user?.id || null]
       );
-      
+
       res.status(201).json({
         id: result.insertId,
         message: 'Attendance recorded successfully'
@@ -136,6 +190,7 @@ router.post('/', authenticateToken, requireRole(['club', 'coach']), async (req, 
 // GET /api/attendance/player/:playerId - Get player attendance history
 router.get('/player/:playerId', authenticateToken, async (req, res, next) => {
   try {
+    await ensureAttendanceSchema();
     const requestedPlayerId = Number(req.params.playerId);
     const role = req.user?.role;
 
