@@ -1450,7 +1450,70 @@ router.put('/:id', authenticateToken, requireRole(['club', 'coach']), async (req
   }
 });
 
-// DELETE /api/trainings/:id - Hide training in trainings module, keep planner/evidence data
+// DELETE /api/trainings/:id - Permanently remove training unless it is confirmed by evidence
+const toTrainingDateKey = (value) => {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    const year = value.getFullYear();
+    const month = String(value.getMonth() + 1).padStart(2, '0');
+    const day = String(value.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  const match = String(value || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : '';
+};
+
+const isTrainingConfirmedByEvidence = async (connection, { trainingId, teamId, trainingDateKey }) => {
+  // 1) Attendance records tied directly to the training.
+  try {
+    const [attendanceRows] = await connection.query(
+      'SELECT id FROM attendance WHERE training_id = ? LIMIT 1',
+      [trainingId]
+    );
+    if (Array.isArray(attendanceRows) && attendanceRows.length > 0) return true;
+  } catch (error) {
+    if (error?.code !== 'ER_NO_SUCH_TABLE' && error?.code !== 'ER_BAD_FIELD_ERROR') throw error;
+  }
+
+  // 2) Evidence module entries stored on the club (key: category:player:date:metric:session).
+  const clubId = await resolveTeamClubId(connection, teamId);
+  if (!clubId) return false;
+
+  let rawEntries = null;
+  try {
+    const [clubRows] = await connection.query(
+      'SELECT evidence_entries_json FROM clubs WHERE id = ? LIMIT 1',
+      [clubId]
+    );
+    rawEntries = clubRows?.[0]?.evidence_entries_json || null;
+  } catch (error) {
+    if (error?.code === 'ER_BAD_FIELD_ERROR' || error?.code === 'ER_NO_SUCH_TABLE') return false;
+    throw error;
+  }
+
+  if (!rawEntries) return false;
+
+  let entries = null;
+  try {
+    entries = typeof rawEntries === 'string' ? JSON.parse(rawEntries) : rawEntries;
+  } catch {
+    return false;
+  }
+  if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return false;
+
+  const teamKey = String(teamId || '').trim();
+  const sessionKey = String(trainingId);
+
+  return Object.entries(entries).some(([entryKey, value]) => {
+    if (!value || typeof value !== 'object') return false;
+
+    const [categoryId = '', , dateKey = '', , sessionId = 'default'] = String(entryKey).split(':');
+    if (String(sessionId).trim() === sessionKey) return true;
+    if (!trainingDateKey || String(dateKey).trim() !== trainingDateKey) return false;
+    return Boolean(teamKey) && String(categoryId).trim() === teamKey;
+  });
+};
+
 router.delete('/:id', authenticateToken, requireRole(['club', 'coach']), async (req, res, next) => {
   try {
     const trainingId = Number(req.params.id);
@@ -1462,8 +1525,9 @@ router.delete('/:id', authenticateToken, requireRole(['club', 'coach']), async (
     try {
       await connection.beginTransaction();
 
+      const dateColumn = await resolveTrainingDateColumn(connection);
       const [rows] = await connection.query(
-        'SELECT description FROM training_sessions WHERE id = ? LIMIT 1',
+        `SELECT id, team_id, ${quoteIdentifier(dateColumn)} AS training_date FROM training_sessions WHERE id = ? LIMIT 1`,
         [trainingId]
       );
 
@@ -1472,17 +1536,48 @@ router.delete('/:id', authenticateToken, requireRole(['club', 'coach']), async (
         return res.status(404).json({ error: 'Training not found' });
       }
 
-      const currentDescription = String(rows[0]?.description || '');
-      const alreadyHidden = currentDescription.includes(TRAININGS_HIDDEN_MARKER);
-      const nextDescription = alreadyHidden
-        ? currentDescription
-        : (currentDescription.trim()
-          ? `${currentDescription}\n${TRAININGS_HIDDEN_MARKER}`
-          : TRAININGS_HIDDEN_MARKER);
+      const teamId = rows[0]?.team_id;
+      const trainingDateKey = toTrainingDateKey(rows[0]?.training_date);
+
+      const confirmedByEvidence = await isTrainingConfirmedByEvidence(connection, {
+        trainingId,
+        teamId,
+        trainingDateKey,
+      });
+
+      if (confirmedByEvidence) {
+        await connection.rollback();
+        return res.status(409).json({
+          error: 'Tréning je potvrdený evidenciou, preto sa už nedá odstrániť.',
+        });
+      }
+
+      // Remove dependent rows first (exercises reference sections), then the session itself.
+      const exerciseFkColumns = await resolveTrainingExercisesForeignKeyColumns(connection);
+      const sectionColumn = await resolveTrainingExercisesSectionColumn(connection);
+      const trainingSectionsTrainingColumn = await resolveTrainingSectionsTrainingColumn(connection);
+
+      const exerciseReference = buildTrainingExerciseReferenceSql(exerciseFkColumns, trainingId, 'te', {
+        sectionColumn,
+        trainingSectionsTrainingColumn,
+      });
+      if (exerciseReference.sql !== '1 = 0') {
+        await connection.query(
+          `DELETE te FROM training_exercises te WHERE ${exerciseReference.sql}`,
+          exerciseReference.params
+        );
+      }
+
+      if (trainingSectionsTrainingColumn) {
+        await connection.query(
+          `DELETE FROM training_sections WHERE ${quoteIdentifier(trainingSectionsTrainingColumn)} = ?`,
+          [trainingId]
+        );
+      }
 
       const [result] = await connection.query(
-        'UPDATE training_sessions SET description = ? WHERE id = ?',
-        [nextDescription, trainingId]
+        'DELETE FROM training_sessions WHERE id = ?',
+        [trainingId]
       );
 
       if (!result?.affectedRows) {
@@ -1491,7 +1586,7 @@ router.delete('/:id', authenticateToken, requireRole(['club', 'coach']), async (
       }
 
       await connection.commit();
-      res.json({ id: trainingId, message: 'Training session hidden from trainings list' });
+      res.json({ id: trainingId, message: 'Training session deleted' });
     } catch (error) {
       await connection.rollback();
       throw error;
