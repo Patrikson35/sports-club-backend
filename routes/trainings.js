@@ -1079,9 +1079,11 @@ router.get('/:id', authenticateToken, async (req, res, next) => {
         ts.*,
         ts.${dateColumn} AS date,
         t.name as team_name,
-        t.age_group
+        t.age_group,
+        c.name as club_name
       FROM training_sessions ts
       LEFT JOIN teams t ON ts.team_id = t.id
+      LEFT JOIN clubs c ON t.club_id = c.id
       WHERE ts.id = ?
     `, [trainingId]);
     
@@ -1091,6 +1093,26 @@ router.get('/:id', authenticateToken, async (req, res, next) => {
     
     const training = trainings[0];
     const trainingMeta = extractPlannerMetaFromDescription(training.description);
+
+    // Coaches assigned to the team/category (teams.coach_id; schema-tolerant).
+    let teamCoaches = [];
+    try {
+      const [coachRows] = await db.query(
+        `SELECT u.id, u.first_name, u.last_name
+         FROM teams tm
+         JOIN users u ON u.id = tm.coach_id
+         WHERE tm.id = ?`,
+        [training.team_id]
+      );
+      teamCoaches = (Array.isArray(coachRows) ? coachRows : []).map((row) => ({
+        id: row.id,
+        firstName: row.first_name,
+        lastName: row.last_name,
+        name: `${row.first_name || ''} ${row.last_name || ''}`.trim(),
+      }));
+    } catch (error) {
+      if (error?.code !== 'ER_BAD_FIELD_ERROR') throw error;
+    }
     
     // Get exercises
     const exerciseNameColumn = await resolveExercisesNameColumn(db);
@@ -1193,13 +1215,15 @@ router.get('/:id', authenticateToken, async (req, res, next) => {
       team: {
         id: training.team_id,
         name: training.team_name,
-        ageGroup: training.age_group
+        ageGroup: training.age_group,
+        clubName: training.club_name || '',
+        coaches: teamCoaches
       },
-      coach: training.coach_first_name ? {
+      coach: teamCoaches.length > 0 ? teamCoaches[0] : (training.coach_first_name ? {
         firstName: training.coach_first_name,
         lastName: training.coach_last_name,
         name: `${training.coach_first_name} ${training.coach_last_name}`
-      } : null,
+      } : null),
       exercises: exercises.map(ex => ({
         id: ex.id,
         exerciseId: ex.exercise_id,
