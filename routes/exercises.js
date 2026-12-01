@@ -31,7 +31,8 @@ const ensureExercisesVisibilityColumns = async (connection = db) => {
     "ALTER TABLE exercises ADD COLUMN created_by_user_id INT NULL",
     "ALTER TABLE exercises ADD COLUMN is_system BOOLEAN DEFAULT FALSE",
     "ALTER TABLE exercises ADD COLUMN custom_labels_json LONGTEXT NULL",
-    "ALTER TABLE exercises ADD COLUMN sport_key VARCHAR(80) NULL"
+    "ALTER TABLE exercises ADD COLUMN sport_key VARCHAR(80) NULL",
+    "ALTER TABLE exercises ADD COLUMN image_url VARCHAR(500) NULL"
   ];
 
   for (const statement of statements) {
@@ -313,6 +314,7 @@ router.get('/', authenticateToken, async (req, res, next) => {
           url: ex.youtube_url || null,
           videoId: ex.youtube_video_id || extractYoutubeVideoId(ex.youtube_url)
         },
+        imageUrl: ex.image_url || null,
         isSystem: isPublicExerciseRecord(ex),
         clubId: ex.club_id || null,
         sportKey: ex.sport_key || null,
@@ -509,6 +511,7 @@ router.get('/:id', authenticateToken, async (req, res, next) => {
         url: exercise.youtube_url || null,
         videoId: exercise.youtube_video_id || extractYoutubeVideoId(exercise.youtube_url)
       },
+      imageUrl: exercise.image_url || null,
       isSystem: isPublicExerciseRecord(exercise),
       clubId: exercise.club_id || null,
       sportKey: exercise.sport_key || null,
@@ -674,13 +677,16 @@ router.put('/:id', authenticateToken, requireRole(['club', 'coach', 'admin']), a
       ? (existing.youtube_url || null)
       : normalizeYoutubeUrl(req.body.youtubeUrl);
     const nextYoutubeVideoId = extractYoutubeVideoId(nextYoutubeUrl);
+    const nextImageUrl = req.body?.imageUrl === undefined
+      ? (existing.image_url || null)
+      : (String(req.body.imageUrl || '').trim() || null);
 
     await db.query(
       `UPDATE exercises
-       SET title = ?, description = ?, sport_key = ?, youtube_url = ?, youtube_video_id = ?
+       SET title = ?, description = ?, sport_key = ?, youtube_url = ?, youtube_video_id = ?, image_url = ?
        WHERE id = ?
        LIMIT 1`,
-      [nextTitle, nextDescription, nextSportKey, nextYoutubeUrl, nextYoutubeVideoId, exerciseId]
+      [nextTitle, nextDescription, nextSportKey, nextYoutubeUrl, nextYoutubeVideoId, nextImageUrl, exerciseId]
     );
 
     return res.json({
@@ -690,6 +696,7 @@ router.put('/:id', authenticateToken, requireRole(['club', 'coach', 'admin']), a
         title: nextTitle,
         description: nextDescription,
         sportKey: nextSportKey,
+        imageUrl: nextImageUrl,
         youtube: {
           url: nextYoutubeUrl,
           videoId: nextYoutubeVideoId
